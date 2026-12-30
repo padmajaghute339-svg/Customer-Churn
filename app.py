@@ -7,6 +7,7 @@ from pathlib import Path
 
 import altair as alt
 import joblib
+import numpy as np
 import pandas as pd
 import streamlit as st
 
@@ -16,8 +17,11 @@ TABLES = ROOT / "outputs" / "tables"
 RAW = ROOT / "data" / "Telco_Customer_Churn_Dataset.csv"
 ADDONS = ["MultipleLines", "OnlineSecurity", "OnlineBackup", "DeviceProtection",
           "TechSupport", "StreamingTV", "StreamingMovies"]
+RAW_REQUIRED = {"gender", "SeniorCitizen", "Partner", "Dependents", "tenure", "PhoneService",
+                *ADDONS, "InternetService", "Contract", "PaperlessBilling", "PaymentMethod",
+                "MonthlyCharges", "TotalCharges"}
 
-st.set_page_config(page_title="Churn Intelligence", page_icon="📡", layout="wide")
+st.set_page_config(page_title="Customer Retention Workbench", page_icon="📡", layout="wide")
 
 # ----------------------------------------------------------------------------- styling
 st.markdown("""
@@ -26,6 +30,8 @@ st.markdown("""
 html, body, [class*="css"] { font-family: 'Inter', sans-serif; }
 .block-container { padding-top: 1.2rem; max-width: 1250px; }
 #MainMenu, footer { visibility: hidden; }
+[data-testid="stSidebar"] { border-right: 1px solid rgba(128,128,128,.2); }
+[data-testid="stSidebar"] [data-testid="stRadio"] label { padding: 5px 0; }
 
 .hero {
   background: linear-gradient(120deg, #0f172a 0%, #1e3a8a 45%, #7c3aed 100%);
@@ -91,7 +97,8 @@ def load_raw():
 
 def encode(raw: pd.DataFrame, columns) -> pd.DataFrame:
     d = raw.copy()
-    d["TotalCharges"] = pd.to_numeric(d["TotalCharges"], errors="coerce").fillna(0.0)
+    charges = d["TotalCharges"].fillna("").astype(str).str.strip().replace("", "0")
+    d["TotalCharges"] = pd.to_numeric(charges, errors="raise")
     for c in ADDONS:
         d[c] = d[c].replace({"No internet service": "No", "No phone service": "No"})
     o = pd.DataFrame(index=d.index)
@@ -108,6 +115,40 @@ def encode(raw: pd.DataFrame, columns) -> pd.DataFrame:
     o["PaymentMethod_Electronic check"] = (d["PaymentMethod"] == "Electronic check").astype(int)
     o["PaymentMethod_Mailed check"] = (d["PaymentMethod"] == "Mailed check").astype(int)
     return o[list(columns)]
+
+
+def prepare_upload(raw: pd.DataFrame, columns):
+    """Validate a batch CSV and return model features plus its detected format."""
+    raw.columns = raw.columns.astype(str).str.strip().str.replace("^\ufeff", "", regex=True)
+    if raw.empty:
+        raise ValueError("This CSV has headers but no customer rows.")
+    if raw.columns.duplicated().any():
+        duplicates = raw.columns[raw.columns.duplicated()].tolist()
+        raise ValueError(f"Duplicate column names are not supported: {duplicates}")
+
+    if RAW_REQUIRED.issubset(raw.columns):
+        input_format = "original Telco"
+        required_values = RAW_REQUIRED - {"TotalCharges"}
+        values = raw[list(required_values)]
+        has_blanks = values.isna().any().any() or values.astype(str).apply(
+            lambda column: column.str.strip().eq("")).any().any()
+        if has_blanks:
+            raise ValueError("One or more required customer values are blank.")
+        features = encode(raw, columns).apply(pd.to_numeric, errors="raise")
+    elif set(columns).issubset(raw.columns):
+        input_format = "encoded model"
+        features = raw.loc[:, columns].apply(pd.to_numeric, errors="raise")
+    else:
+        raw_missing = sorted(RAW_REQUIRED - set(raw.columns))
+        encoded_missing = sorted(set(columns) - set(raw.columns))
+        raise ValueError("CSV format not recognized. Upload the original Telco dataset or an encoded train/test "
+                         f"file. Missing original columns: {raw_missing}. Missing encoded columns: {encoded_missing}.")
+
+    if features.isna().any().any():
+        raise ValueError("Customer data contains blank or invalid feature values.")
+    if not np.isfinite(features.to_numpy(dtype=float)).all():
+        raise ValueError("Customer data contains non-finite feature values.")
+    return features, input_format
 
 
 def risk(p):
@@ -136,25 +177,49 @@ model, info = load_model()
 cols = info["all_features"]
 df = load_raw()
 
-# ----------------------------------------------------------------------------- hero + KPIs
+# ----------------------------------------------------------------------------- app shell
+st.sidebar.markdown("## 📡 Churn Desk")
+st.sidebar.caption("Customer retention workspace")
+page = st.sidebar.radio("Workspace", ["Overview", "Predict", "Batch scoring", "Insights", "About"],
+                        label_visibility="collapsed")
+st.sidebar.divider()
+st.sidebar.caption(f"Model · {info['best_model']}")
+st.sidebar.caption("Risk scores are rankings, not guaranteed probabilities.")
+
 st.markdown(f"""
 <div class="hero">
-  <h1>📡 Churn Intelligence</h1>
-  <p>Predict which telecom customers are about to leave - and what to do about it.</p>
+  <h1>Customer Retention Workbench</h1>
+  <p>Find at-risk customers, prioritize outreach, and turn churn signals into retention actions.</p>
   <span class="pill">🤖 {info['best_model']}</span><span class="pill">📈 ROC-AUC 0.85</span>
-  <span class="pill">🎯 Recall 78%</span><span class="pill">🏢 SaiKet Systems · Data Science Internship</span>
+  <span class="pill">🎯 Recall 78%</span><span class="pill">7,043 customer reference dataset</span>
 </div>""", unsafe_allow_html=True)
 
-k = st.columns(4)
-for c, (v, l) in zip(k, [(f"{len(df):,}", "Customers analysed"), (f"{df.Churned.mean():.1%}", "Overall churn rate"),
-                         (f"${df.MonthlyCharges.mean():.0f}", "Avg monthly bill"), ("0.847", "Model ROC-AUC")]):
-    c.markdown(f'<div class="kpi"><div class="v">{v}</div><div class="l">{l}</div></div>', unsafe_allow_html=True)
-st.write("")
-
-tab1, tab2, tab3, tab4 = st.tabs(["🔮 Predict", "📂 Batch scoring", "📊 Insights", "ℹ️ About"])
-
 # ----------------------------------------------------------------------------- Predict
-with tab1:
+if page == "Overview":
+    st.markdown("### Start with a customer or a file")
+    st.write("Use the individual risk assessment for a one-off decision, or score a customer list to build an outreach queue.")
+    k = st.columns(4)
+    for c, (v, l) in zip(k, [(f"{len(df):,}", "Reference customers"),
+                             (f"{df.Churned.mean():.1%}", "Reference churn rate"),
+                             (f"${df.MonthlyCharges.mean():.0f}", "Average monthly bill"),
+                             ("0.847", "Model ROC-AUC")]):
+        c.markdown(f'<div class="kpi"><div class="v">{v}</div><div class="l">{l}</div></div>',
+                   unsafe_allow_html=True)
+    st.write("")
+    a, b = st.columns(2, gap="large")
+    with a:
+        st.markdown('<div class="card"><h4>🎯 Assess a customer</h4>'
+                    '<p>Explore a customer profile, estimate churn risk, and see suggested retention actions.</p>'
+                    '<p><b>Go to Predict</b> in the left navigation.</p></div>', unsafe_allow_html=True)
+    with b:
+        st.markdown('<div class="card"><h4>📁 Prioritize a customer list</h4>'
+                    '<p>Upload a CSV to score every row, review high-risk customers, and export the results.</p>'
+                    '<p><b>Go to Batch scoring</b> in the left navigation.</p></div>', unsafe_allow_html=True)
+    st.markdown("#### What the model identifies")
+    st.write("Contract type, customer tenure, payment method, and service choices help prioritize retention outreach. "
+             "Use scores to rank customers—not as certainty about an individual.")
+
+elif page == "Predict":
     left, right = st.columns([1.35, 1], gap="large")
     with left:
         with st.form("customer"):
@@ -227,39 +292,63 @@ with tab1:
                         unsafe_allow_html=True)
 
 # ----------------------------------------------------------------------------- Batch
-with tab2:
-    st.markdown("#### Score a whole customer file")
-    st.write("Upload a CSV with the original Telco columns. Try it with `data/Telco_Customer_Churn_Dataset.csv`.")
-    up = st.file_uploader("Drop CSV here", type="csv")
+elif page == "Batch scoring":
+    st.markdown("### Score a customer list")
+    st.write("Upload a customer CSV to create a risk-ranked outreach list. Both the original Telco format and "
+             "the encoded `data/train.csv` / `data/test.csv` format are supported.")
+    with st.expander("CSV format and example"):
+        st.write("Original-format files need the customer profile columns from the Telco dataset. Encoded files "
+                 "need the model's feature columns; `customerID` and `Churn` are optional and are retained if present.")
+        st.download_button("Download example CSV", df.drop(columns=["Churned"]).head(10).to_csv(index=False),
+                           "telco_customer_example.csv", "text/csv")
+    up = st.file_uploader("Choose a CSV file", type=["csv"], help="Maximum file size follows the app's Streamlit configuration.")
     if up:
-        raw = pd.read_csv(up)
-        need = {"gender", "SeniorCitizen", "Partner", "Dependents", "tenure", "PhoneService", *ADDONS,
-                "InternetService", "Contract", "PaperlessBilling", "PaymentMethod", "MonthlyCharges", "TotalCharges"}
-        missing = need - set(raw.columns)
-        if missing:
-            st.error(f"Missing columns: {sorted(missing)}")
-        else:
-            res = raw.copy()
-            res["churn_score"] = model.predict_proba(encode(raw, cols))[:, 1].round(3)
-            res["risk"] = pd.cut(res.churn_score, [-1, .3, .5, 2], labels=["Low", "Medium", "High"])
-            hi = res[res.risk == "High"]
-            m = st.columns(3)
-            m[0].metric("Customers scored", f"{len(res):,}")
-            m[1].metric("High-risk", f"{len(hi):,}", f"{len(hi)/len(res):.0%} of base", delta_color="inverse")
-            m[2].metric("Annual revenue at risk", f"${hi.MonthlyCharges.sum()*12:,.0f}")
-            dist = res.risk.value_counts().reindex(["Low", "Medium", "High"]).reset_index()
-            dist.columns = ["risk", "customers"]
-            st.altair_chart(alt.Chart(dist).mark_bar(cornerRadiusTopLeft=8, cornerRadiusTopRight=8).encode(
-                x=alt.X("risk:N", sort=["Low", "Medium", "High"], title=None), y=alt.Y("customers:Q", title=None),
-                color=alt.Color("risk:N", legend=None, scale=alt.Scale(domain=["Low", "Medium", "High"],
-                                                                       range=["#10b981", "#f59e0b", "#ef4444"]))
-            ).properties(height=220), use_container_width=True)
-            st.dataframe(res.sort_values("churn_score", ascending=False), use_container_width=True, height=360)
-            st.download_button("⬇️ Download predictions", res.to_csv(index=False), "churn_predictions.csv", "text/csv")
+        try:
+            raw = pd.read_csv(up)
+        except (pd.errors.EmptyDataError, pd.errors.ParserError, UnicodeDecodeError) as exc:
+            st.error(f"Could not read this CSV. Check that it is a valid, comma-separated text file. Details: {exc}")
+            raw = None
+        if raw is not None:
+            try:
+                features, input_format = prepare_upload(raw, cols)
+            except (TypeError, ValueError) as exc:
+                st.error(f"Could not process this upload. {exc}")
+                features = None
+            if features is not None:
+                st.caption(f"Detected {input_format} CSV · {len(raw):,} customer rows")
+                res = raw.copy()
+                res["churn_score"] = model.predict_proba(features)[:, 1].round(3)
+                res["risk"] = pd.cut(res.churn_score, [-1, .3, .5, 2],
+                                     labels=["Low", "Medium", "High"], include_lowest=True)
+                hi = res[res.risk == "High"]
+                m = st.columns(3)
+                m[0].metric("Customers scored", f"{len(res):,}")
+                m[1].metric("High-risk", f"{len(hi):,}", f"{len(hi)/len(res):.0%} of base",
+                            delta_color="inverse")
+                if "MonthlyCharges" in res.columns:
+                    charges = pd.to_numeric(res["MonthlyCharges"], errors="coerce")
+                    annual_revenue = charges[hi.index].sum() * 12
+                    m[2].metric("Annual revenue at risk", f"${annual_revenue:,.0f}")
+                else:
+                    m[2].metric("Annual revenue at risk", "Unavailable",
+                                help="MonthlyCharges is not included in this encoded CSV.")
+                dist = res.risk.value_counts().reindex(["Low", "Medium", "High"], fill_value=0).rename_axis(
+                    "risk").reset_index(name="customers")
+                st.altair_chart(alt.Chart(dist).mark_bar(cornerRadiusTopLeft=8, cornerRadiusTopRight=8).encode(
+                    x=alt.X("risk:N", sort=["Low", "Medium", "High"], title=None),
+                    y=alt.Y("customers:Q", title=None),
+                    color=alt.Color("risk:N", legend=None, scale=alt.Scale(domain=["Low", "Medium", "High"],
+                                                                           range=["#10b981", "#f59e0b", "#ef4444"]))
+                ).properties(height=220), use_container_width=True)
+                st.dataframe(res.sort_values("churn_score", ascending=False),
+                             use_container_width=True, height=360)
+                st.download_button("Download scored customers", res.to_csv(index=False),
+                                   "churn_predictions.csv", "text/csv")
 
 # ----------------------------------------------------------------------------- Insights
-with tab3:
-    st.markdown("#### What drives churn in this dataset")
+elif page == "Insights":
+    st.markdown("### Churn patterns")
+    st.write("Explore churn behavior in the built-in Telco reference dataset. These patterns are descriptive, not causal.")
     base = df.Churned.mean()
 
     def bar(frame, x, title, sort=None):
@@ -291,7 +380,7 @@ with tab3:
             use_container_width=True)
 
 # ----------------------------------------------------------------------------- About
-with tab4:
+elif page == "About":
     st.markdown("""
 <div class="card"><h4>About this project</h4>
 Customer churn analysis and prediction on the Telco dataset (7,043 customers).</div>
